@@ -1,0 +1,14 @@
+.env
+data/
+logs/
+dwc_server/logs/
+*.db
+*.db-*
+*.log
+roms/
+*.nds
+.venv/
+__pycache__/
+*.pyc
+.vscode/
+adminpageconf.json

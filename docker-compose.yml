@@ -1,0 +1,11 @@
+services:
+  wfc:
+    build: .
+    container_name: hgreloaded-wfc
+    restart: unless-stopped
+    # Host networking preserves real client source IPs for GPCM status relays (|ip|)
+    # and lets UDP 27901 GameSpy NAT Negotiation work cleanly across NAT routers.
+    network_mode: host
+    env_file: .env
+    volumes:
+      - ./data:/data

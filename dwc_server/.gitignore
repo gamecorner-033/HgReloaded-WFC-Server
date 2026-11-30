@@ -1,0 +1,7 @@
+**/__pycache__/
+logs/
+*.db
+*.pyc
+adminpageconf.json
+Remote.log
+RunMeAsAdmin.bat

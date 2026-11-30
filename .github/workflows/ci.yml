@@ -1,0 +1,54 @@
+name: WFC Server CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  smoke-and-docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Syntax check all Python files
+        run: |
+          python - << 'EOF'
+          import pathlib, py_compile
+          files = list(pathlib.Path(".").rglob("*.py"))
+          for f in files:
+              py_compile.compile(str(f), doraise=True)
+          print(f"Compiled {len(files)} Python files cleanly.")
+          EOF
+
+      - name: Public DNS hardening & HTTP conntest smoke test
+        env:
+          WFC_LOG_DIR: ${{ runner.temp }}/wfc-logs
+        run: |
+          python -u wfc_dns_server.py --public-ip 203.0.113.10 --bind-ip 127.0.0.1 --port 15353 &
+          DNS_PID=$!
+          python -u wfc_http_proxy.py --bind-ip 127.0.0.1 --port 18080 &
+          HTTP_PID=$!
+          cleanup() {
+            kill "$DNS_PID" "$HTTP_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sleep 2
+
+          python - << 'EOF'
+          import test_wfc_e2e as e2e
+
+          e2e.test_dns("127.0.0.1", "203.0.113.10", dns_port=15353, public_mode=True)
+          e2e.test_conntest("127.0.0.1", http_port=18080)
+          print("CI smoke tests passed cleanly.")
+          EOF
+
+      - name: Build Docker image
+        run: docker build -t hgreloaded-wfc-ci .
