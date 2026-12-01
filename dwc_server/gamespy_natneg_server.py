@@ -161,7 +161,8 @@ def handle_natneg_init(nn, recv_data, addr, socket):
         'gameid': None,
     })
 
-    # In fact, it's a pointer
+    # Update session endpoints for this client
+    prev_game_addr = client_id_session['game_addr']
     client_id_session['gameid'] = gameid
     client_id_session['addr'] = addr
     client_id_session['use_game_port'] = use_game_port
@@ -169,10 +170,14 @@ def handle_natneg_init(nn, recv_data, addr, socket):
         client_id_session['localaddr'] = localaddr
     if use_game_port == 1:
         if port_type == 0:
+            if prev_game_addr is not None and prev_game_addr != addr:
+                client_id_session['connected'] = False
             client_id_session['game_addr'] = addr
         else:
             client_id_session['ctrl_addr'] = addr
     else:
+        if prev_game_addr is not None and prev_game_addr != addr:
+            client_id_session['connected'] = False
         client_id_session['game_addr'] = addr
         client_id_session['ctrl_addr'] = addr
 

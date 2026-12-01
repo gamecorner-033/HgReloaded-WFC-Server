@@ -684,7 +684,7 @@ def test_same_ip_natneg_relay(host: str, expected_ip: str) -> None:
     expected_relay_ip = "127.0.0.1" if host == "127.0.0.1" else expected_ip
     expected_relay_ip_bytes = socket.inet_aton(expected_relay_ip)
     expected_relay_port_bytes = struct.pack(">H", 27901)
-    cookie = struct.pack(">I", 0x9AF10071)
+    cookie = os.urandom(4)
 
     def nn_init_pkt(port_type: int, client_idx: int) -> bytes:
         return (
