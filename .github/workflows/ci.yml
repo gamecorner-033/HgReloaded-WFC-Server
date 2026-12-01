@@ -50,5 +50,62 @@ jobs:
           print("CI smoke tests passed cleanly.")
           EOF
 
+      - name: Unit test same-IP NATNeg relay & ServerBrowser flag suppression
+        env:
+          WFC_DWC_LOG_DIR: ${{ runner.temp }}/wfc-dwc-logs
+        run: |
+          python - << 'EOF'
+          import os
+          import sys
+          import threading
+          from types import SimpleNamespace
+
+          os.chdir("dwc_server")
+          sys.path.insert(0, os.getcwd())
+          import gamespy_server_browser_server as sb
+          import gamespy_natneg_server as nn
+          import other.utils as utils
+
+          pub_int = str(utils.get_ip_from_str("198.51.100.10", False))
+          info = {
+              "publicip": pub_int,
+              "publicport": "50996",
+              "localip0": "10.64.0.16",
+              "localport": "58998",
+              "natneg": "1",
+              "requested": {"dwc_pid": "1"},
+          }
+
+          same_sess = sb.Session.__new__(sb.Session)
+          same_sess.console = 0
+          same_sess.address = SimpleNamespace(host="198.51.100.10", port=54699)
+          same_data = same_sess.generate_server_list_data(same_sess.address, ["dwc_pid"], info)
+          assert (same_data[0] & sb.ServerListFlags.PRIVATE_IP_FLAG) == 0, hex(same_data[0])
+          assert (same_data[0] & sb.ServerListFlags.NONSTANDARD_PRIVATE_PORT_FLAG) == 0, hex(same_data[0])
+          assert (same_data[0] & sb.ServerListFlags.CONNECT_NEGOTIATE_FLAG) != 0, hex(same_data[0])
+
+          diff_sess = sb.Session.__new__(sb.Session)
+          diff_sess.console = 0
+          diff_sess.address = SimpleNamespace(host="198.51.100.99", port=54699)
+          diff_data = diff_sess.generate_server_list_data(diff_sess.address, ["dwc_pid"], info)
+          assert (diff_data[0] & sb.ServerListFlags.PRIVATE_IP_FLAG) != 0, hex(diff_data[0])
+          assert (diff_data[0] & sb.ServerListFlags.NONSTANDARD_PRIVATE_PORT_FLAG) != 0, hex(diff_data[0])
+
+          srv = nn.GameSpyNatNegUDPServer.__new__(nn.GameSpyNatNegUDPServer)
+          srv.relay_peers = {}
+          srv.relay_lock = threading.Lock()
+          a = ("198.51.100.10", 50001)
+          b = ("198.51.100.10", 50002)
+          c = ("198.51.100.10", 50003)
+          srv.register_relay_pair(a, b, 0x11223344)
+          assert srv.relay_peers[a]["peer"] == b and srv.relay_peers[b]["peer"] == a
+          srv.register_relay_pair(a, c, 0x55667788)
+          assert b not in srv.relay_peers
+          assert srv.relay_peers[a]["peer"] == c and srv.relay_peers[c]["peer"] == a
+          srv.unregister_relay_addr(a)
+          assert a not in srv.relay_peers and c not in srv.relay_peers
+          print("CI unit tests passed cleanly.")
+          EOF
+
       - name: Build Docker image
         run: docker build -t hgreloaded-wfc-ci .

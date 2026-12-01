@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 """
 
 import logging
+import os
 import socket
 import traceback
 
@@ -62,6 +63,11 @@ GameSpyServerDatabase.register("get_natneg_server")
 GameSpyServerDatabase.register("delete_natneg_server")
 
 address = dwc_config.get_ip_port('GameSpyServerBrowserServer')
+
+
+def _same_ip_relay_enabled() -> bool:
+    """Return True when same-IP peers should be steered through the NATNeg relay."""
+    return os.environ.get("WFC_SAME_IP_RELAY", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 class GameSpyServerBrowserServer(object):
@@ -307,6 +313,9 @@ class Session(LineReceiver):
 
                 ip = utils.get_bytes_from_int_signed(int(server_info['publicip']), self.console)
                 flags_buffer += ip
+                server_pub_ip = '.'.join(str(b) for b in ip)
+                requester_ip = getattr(address, 'host', None) if address is not None else None
+                omit_private = _same_ip_relay_enabled() and requester_ip == server_pub_ip
 
                 flags |= ServerListFlags.NONSTANDARD_PORT_FLAG
 
@@ -315,14 +324,21 @@ class Session(LineReceiver):
                 else:
                     flags_buffer += utils.get_bytes_from_short(int(server_info['localport']), True)
 
-                if "localip0" in server_info:
-                    # How to handle multiple localips?
-                    flags |= ServerListFlags.PRIVATE_IP_FLAG
-                    flags_buffer += bytearray([int(x) for x in server_info['localip0'].split('.')])  # IP
+                if omit_private and ("localip0" in server_info or "localport" in server_info):
+                    self.log(
+                        logging.INFO,
+                        "Omitting PRIVATE_IP_FLAG for same-IP peer (localip0=%s) to force NATNeg relay",
+                        server_info.get("localip0", ""),
+                    )
+                else:
+                    if "localip0" in server_info:
+                        # How to handle multiple localips?
+                        flags |= ServerListFlags.PRIVATE_IP_FLAG
+                        flags_buffer += bytearray([int(x) for x in server_info['localip0'].split('.')])  # IP
 
-                if "localport" in server_info:
-                    flags |= ServerListFlags.NONSTANDARD_PRIVATE_PORT_FLAG
-                    flags_buffer += utils.get_bytes_from_short(int(server_info['localport']), True)
+                    if "localport" in server_info:
+                        flags |= ServerListFlags.NONSTANDARD_PRIVATE_PORT_FLAG
+                        flags_buffer += utils.get_bytes_from_short(int(server_info['localport']), True)
 
                 flags |= ServerListFlags.ICMP_IP_FLAG
                 flags_buffer += bytearray([int(x) for x in "0.0.0.0".split('.')])
@@ -469,7 +485,7 @@ class Session(LineReceiver):
                     self.log(logging.DEBUG, "Found own server: %s", self.own_server)
 
             elif len(data) == 10 and bytearray(data)[0:6] == bytearray([0xfd, 0xfc, 0x1e, 0x66, 0x6a, 0xb2]):
-                natneg_session = utils.get_int_signed(data, 6)
+                natneg_session = utils.get_int(data, 6)
                 self.log(logging.DEBUG, "Adding %d to natneg server list: %s", natneg_session, server)
                 # Store info in backend so we can get it later in natneg
                 self.server_manager.add_natneg_server(natneg_session, server)

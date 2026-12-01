@@ -7,6 +7,7 @@ import http.client
 import os
 import socket
 import struct
+import sys
 import time
 import urllib.parse
 
@@ -513,6 +514,294 @@ def test_natneg(host: str, expected_ip: str) -> None:
         s.close()
 
 
+def _qr2_heartbeat(session_raw: bytes, kv_pairs: list[tuple[str, str]]) -> bytes:
+    pkt = bytearray([0x03]) + session_raw
+    for key, val in kv_pairs:
+        pkt += key.encode("ascii") + b"\x00" + val.encode("ascii") + b"\x00"
+    pkt += b"\x00"
+    return bytes(pkt)
+
+
+def _read_cstr(buf: bytes, pos: int) -> tuple[str, int]:
+    end = buf.index(0, pos)
+    return buf[pos:end].decode("ascii"), end + 1
+
+
+def _recv_until(sock: socket.socket, pred, timeout: float = 4.0) -> tuple[bytes, tuple[str, int]]:
+    deadline = time.monotonic() + timeout
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise AssertionError("Timed out waiting for expected UDP packet")
+        sock.settimeout(rem)
+        data, addr = sock.recvfrom(2048)
+        if pred(data):
+            return data, addr
+
+
+def test_same_ip_server_browser_omits_private_ip(host: str) -> None:
+    dwc_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dwc_server")
+    if dwc_dir not in sys.path:
+        sys.path.insert(0, dwc_dir)
+    from gamespy.gs_utility import EncTypeX, generate_secret_keys, prepare_rc4_base64
+
+    secret_key = generate_secret_keys(os.path.join(dwc_dir, "gslist.cfg"))["pokemondpds"]
+    session_raw = os.urandom(4)
+    dummy_pid = "999901"
+
+    qr_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    qr_sock.settimeout(4.0)
+    sb_sock = None
+    try:
+        hb = _qr2_heartbeat(
+            session_raw,
+            [
+                ("localip0", "10.64.0.16"),
+                ("localport", "58998"),
+                ("natneg", "1"),
+                ("statechanged", "1"),
+                ("gamename", "pokemondpds"),
+                ("publicip", "0"),
+                ("publicport", "0"),
+                ("numplayers", "0"),
+                ("maxplayers", "1"),
+                ("dwc_pid", dummy_pid),
+                ("dwc_mtype", "2"),
+                ("dwc_mresv", "0"),
+                ("dwc_mver", "3"),
+                ("dwc_eval", "1"),
+            ],
+        )
+        qr_sock.sendto(hb, (host, 27900))
+        chal_pkt, _ = _recv_until(
+            qr_sock,
+            lambda d: len(d) > 7 and d[:3] == b"\xfe\xfd\x01" and d[3:7] == session_raw,
+        )
+        server_challenge = chal_pkt[7:].rstrip(b"\x00").decode("ascii")
+
+        rc4_reply = prepare_rc4_base64(secret_key, server_challenge)
+        qr_sock.sendto(b"\x01" + session_raw + rc4_reply + b"\x00", (host, 27900))
+        reg_pkt, _ = _recv_until(
+            qr_sock,
+            lambda d: d == b"\xfe\xfd\x0a" + session_raw,
+        )
+        assert reg_pkt == b"\xfe\xfd\x0a" + session_raw
+
+        sb_challenge = b"E2ESB001"
+        body = (
+            b"\x00\x01\x03"
+            + struct.pack("<I", 0)
+            + b"pokemondpds\x00"
+            + b"pokemondpds\x00"
+            + sb_challenge
+            + f"dwc_pid = {dummy_pid}\x00".encode("ascii")
+            + b"\\dwc_pid\\dwc_mtype\x00"
+            + struct.pack(">I", 0x80)
+            + struct.pack("<I", 6)
+        )
+        sb_req = struct.pack(">H", len(body) + 2) + body
+
+        sb_sock = socket.create_connection((host, 28910), timeout=5.0)
+        sb_sock.sendall(sb_req)
+
+        raw = bytearray()
+        deadline = time.monotonic() + 5.0
+        dec = EncTypeX()
+        encxkey = bytearray(261)
+        payload = bytearray()
+        initialized = False
+        header_skip = 0
+
+        while time.monotonic() < deadline:
+            sb_sock.settimeout(max(0.2, deadline - time.monotonic()))
+            try:
+                chunk = sb_sock.recv(4096)
+            except TimeoutError:
+                break
+            if not chunk:
+                break
+            raw.extend(chunk)
+            if not initialized and len(raw) >= 20:
+                header_len = (raw[0] ^ 0xEC) + 2
+                data_start = raw[header_len - 1] ^ 0xEA
+                total_hdr = header_len + data_start
+                if len(raw) >= total_hdr:
+                    init_tail = dec.init(encxkey, secret_key.encode("ascii"), bytearray(sb_challenge), bytes(raw[:total_hdr]))
+                    assert init_tail is not None, "Failed to initialize EncTypeX state"
+                    rest = bytearray(raw[total_hdr:])
+                    dec.func6(encxkey, rest, len(rest))
+                    payload.extend(rest)
+                    header_skip = len(raw)
+                    initialized = True
+            elif initialized and len(raw) > header_skip:
+                rest = bytearray(raw[header_skip:])
+                dec.func6(encxkey, rest, len(rest))
+                payload.extend(rest)
+                header_skip = len(raw)
+
+            if initialized and payload.endswith(b"\x00\xff\xff\xff\xff"):
+                break
+
+        assert initialized, f"ServerBrowser reply too short to initialize EncTypeX: len={len(raw)}"
+        assert payload.endswith(b"\x00\xff\xff\xff\xff"), f"Incomplete ServerBrowser reply: {bytes(payload).hex()}"
+
+        pos = 6  # skip 4-byte requester IP + 2-byte requester port
+        key_count = struct.unpack_from("<H", payload, pos)[0]
+        pos += 2
+        assert key_count == 2, f"Expected 2 field headers, got {key_count}"
+        for _ in range(key_count):
+            _, pos = _read_cstr(payload, pos)
+            assert payload[pos] == 0, f"Expected trailing nul after field header at {pos}"
+            pos += 1
+
+        flags = payload[pos]
+        assert (flags & 0x04) != 0, f"Expected CONNECT_NEGOTIATE_FLAG in flags=0x{flags:02x}"
+        assert (flags & 0x02) == 0, f"PRIVATE_IP_FLAG should be omitted for same-IP peer, flags=0x{flags:02x}"
+        assert (flags & 0x20) == 0, (
+            f"NONSTANDARD_PRIVATE_PORT_FLAG should be omitted for same-IP peer, flags=0x{flags:02x}"
+        )
+        print(f"[PASS] ServerBrowser same-IP PRIVATE_IP_FLAG omission (flags=0x{flags:02x}, CONNECT_NEGOTIATE set)")
+    finally:
+        if sb_sock is not None:
+            sb_sock.close()
+        try:
+            close_hb = _qr2_heartbeat(
+                session_raw,
+                [
+                    ("gamename", "pokemondpds"),
+                    ("statechanged", "2"),
+                    ("publicip", "0"),
+                    ("publicport", "0"),
+                ],
+            )
+            qr_sock.sendto(close_hb, (host, 27900))
+        except OSError:
+            pass
+        qr_sock.close()
+
+
+def test_same_ip_natneg_relay(host: str, expected_ip: str) -> None:
+    expected_relay_ip = "127.0.0.1" if host == "127.0.0.1" else expected_ip
+    expected_relay_ip_bytes = socket.inet_aton(expected_relay_ip)
+    expected_relay_port_bytes = struct.pack(">H", 27901)
+    cookie = struct.pack(">I", 0x9AF10071)
+
+    def nn_init_pkt(port_type: int, client_idx: int) -> bytes:
+        return (
+            b"\xfd\xfc\x1e\x66\x6a\xb2\x03\x00"
+            + cookie
+            + bytes([port_type, client_idx, 1])
+            + socket.inet_aton("10.64.0.16")
+            + b"\x00\x00pokemondpds\x00"
+        )
+
+    def nn_ack_pkt(client_idx: int) -> bytes:
+        return (
+            b"\xfd\xfc\x1e\x66\x6a\xb2\x03\x06"
+            + cookie
+            + bytes([0x90, client_idx, 0x01])
+            + socket.inet_aton("10.64.0.16")
+            + b"\x00\x90"
+        )
+
+    a_game = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    a_ctrl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    b_game = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    b_ctrl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for sock in (a_game, a_ctrl, b_game, b_ctrl):
+        sock.bind(("0.0.0.0", 0))
+        sock.settimeout(4.0)
+
+    try:
+        # 1. Peer A initializes game socket (port_type=0) + control socket (port_type=1)
+        a_game.sendto(nn_init_pkt(0, 0), (host, 27901))
+        a_ctrl.sendto(nn_init_pkt(1, 0), (host, 27901))
+        _recv_until(a_game, lambda d: d[:6] == b"\xfd\xfc\x1e\x66\x6a\xb2" and d[7] == 0x01 and d[8:12] == cookie)
+        _recv_until(a_ctrl, lambda d: d[:6] == b"\xfd\xfc\x1e\x66\x6a\xb2" and d[7] == 0x01 and d[8:12] == cookie)
+
+        # 2. Peer B initializes game socket + control socket on same external IP
+        b_game.sendto(nn_init_pkt(0, 1), (host, 27901))
+        b_ctrl.sendto(nn_init_pkt(1, 1), (host, 27901))
+
+        conn_a, _ = _recv_until(
+            a_ctrl,
+            lambda d: d[:6] == b"\xfd\xfc\x1e\x66\x6a\xb2" and d[7] == 0x05 and d[8:12] == cookie,
+        )
+        conn_b, _ = _recv_until(
+            b_ctrl,
+            lambda d: d[:6] == b"\xfd\xfc\x1e\x66\x6a\xb2" and d[7] == 0x05 and d[8:12] == cookie,
+        )
+        _recv_until(b_game, lambda d: d[:6] == b"\xfd\xfc\x1e\x66\x6a\xb2" and d[7] == 0x05 and d[8:12] == cookie)
+
+        for label, conn_pkt in (("Peer A", conn_a), ("Peer B", conn_b)):
+            assert conn_pkt[12:16] == expected_relay_ip_bytes, (
+                f"{label} NN_CONNECT IP={socket.inet_ntoa(conn_pkt[12:16])}, expected {expected_relay_ip}"
+            )
+            assert conn_pkt[16:18] == expected_relay_port_bytes, (
+                f"{label} NN_CONNECT port={struct.unpack('>H', conn_pkt[16:18])[0]}, expected 27901"
+            )
+
+        # 3. Acknowledge NN_CONNECT from control sockets
+        a_ctrl.sendto(nn_ack_pkt(0), (host, 27901))
+        b_ctrl.sendto(nn_ack_pkt(1), (host, 27901))
+        time.sleep(0.1)
+
+        # 4. Verify bidirectional NN_CONNECT_PING (0x07) relay between game sockets
+        ping_ab = (
+            b"\xfd\xfc\x1e\x66\x6a\xb2\x03\x07"
+            + cookie
+            + expected_relay_ip_bytes
+            + expected_relay_port_bytes
+            + b"\x00\x00"
+        )
+        a_game.sendto(ping_ab, (host, 27901))
+        got_ab, src_ab = _recv_until(b_game, lambda d: d == ping_ab)
+        assert got_ab == ping_ab and src_ab[1] == 27901
+
+        ping_ba = ping_ab[:-2] + b"\x01\x00"
+        b_game.sendto(ping_ba, (host, 27901))
+        got_ba, src_ba = _recv_until(a_game, lambda d: d == ping_ba)
+        assert got_ba == ping_ba and src_ba[1] == 27901
+
+        # 5. Verify bidirectional GT2 game traffic relay
+        gt2_ab = b"\xfe\xfe\x00\x01HGRL_BATTLE_A_TO_B"
+        a_game.sendto(gt2_ab, (host, 27901))
+        relayed_ab, src_gt2_ab = _recv_until(b_game, lambda d: d == gt2_ab)
+        assert relayed_ab == gt2_ab and src_gt2_ab[1] == 27901
+
+        gt2_ba = b"\xfe\xfe\x00\x02HGRL_BATTLE_B_TO_A"
+        b_game.sendto(gt2_ba, (host, 27901))
+        relayed_ba, src_gt2_ba = _recv_until(a_game, lambda d: d == gt2_ba)
+        assert relayed_ba == gt2_ba and src_gt2_ba[1] == 27901
+
+        # 6. Verify NN_REPORT (0x0D) still gets handled locally without leaking to peer game socket
+        report_pkt = (
+            b"\xfd\xfc\x1e\x66\x6a\xb2\x03\x0d"
+            + cookie
+            + b"\x00\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00"
+            + b"pokemondpds".ljust(50, b"\x00")
+        )
+        assert len(report_pkt) == 73
+        a_ctrl.sendto(report_pkt, (host, 27901))
+        ack_pkt, _ = _recv_until(
+            a_ctrl,
+            lambda d: d[:6] == b"\xfd\xfc\x1e\x66\x6a\xb2" and d[7] == 0x0E and d[8:12] == cookie,
+        )
+        assert ack_pkt[7] == 0x0E
+
+        b_game.settimeout(0.3)
+        try:
+            stray, _ = b_game.recvfrom(2048)
+            assert stray[:8] != b"\xfd\xfc\x1e\x66\x6a\xb2\x03\x0d", "NN_REPORT leaked into game relay"
+        except TimeoutError:
+            pass
+
+        print(f"[PASS] Same-IP NATNEG + UDP 27901 relay ({expected_relay_ip}:27901 ping & GT2 A<->B + NN_REPORT)")
+    finally:
+        for sock in (a_game, a_ctrl, b_game, b_ctrl):
+            sock.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="E2E verification suite for HgReloaded WFC Server")
     parser.add_argument(
@@ -541,6 +830,8 @@ def main() -> int:
     test_two_client_autofriend_live(args.host, args.http_port)
     test_qr2_available(args.host)
     test_natneg(args.host, expected_ip)
+    test_same_ip_server_browser_omits_private_ip(args.host)
+    test_same_ip_natneg_relay(args.host, expected_ip)
     print("\nALL E2E CHECKS PASSED.")
     return 0
 

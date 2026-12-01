@@ -27,6 +27,8 @@ http://wiki.tockdom.com/wiki/Server_NATNEG
 """
 
 import logging
+import os
+import socket as std_socket
 import socketserver
 import threading
 import time
@@ -39,6 +41,48 @@ from multiprocessing.managers import BaseManager
 import dwc_config
 
 logger = dwc_config.get_logger('GameSpyNatNegServer')
+
+RELAY_IDLE_TIMEOUT = 180.0
+SESSION_IDLE_TIMEOUT = 300.0
+
+
+def _same_ip_relay_enabled() -> bool:
+    """Return True when same-IP peers should be relayed via UDP 27901."""
+    return os.environ.get("WFC_SAME_IP_RELAY", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _detect_default_ipv4() -> str:
+    """Return the primary outbound local IPv4 address, falling back to loopback."""
+    sock = std_socket.socket(std_socket.AF_INET, std_socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        return sock.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        sock.close()
+
+
+def _build_nn_connect(header_prefix: bytes, target_ip: str, target_port: int) -> bytearray:
+    """Build a 20-byte NN_CONNECT (0x05) packet targeting (target_ip, target_port)."""
+    output = bytearray(header_prefix[:12])
+    output += utils.get_bytes_from_ip_str(target_ip)
+    output += utils.get_bytes_from_short(target_port, True)
+    output += bytearray([0x42, 0x00])
+    output[7] = 0x05  # NN_CONNECT
+    return output
+
+
+def _connect_targets(sess: dict) -> list[tuple[str, int]]:
+    """Return unique candidate socket addresses to deliver NN_CONNECT to for a session."""
+    targets: list[tuple[str, int]] = []
+    for key in ("ctrl_addr", "game_addr"):
+        candidate = sess.get(key)
+        if candidate is not None and candidate not in targets:
+            targets.append(candidate)
+    if not targets and sess.get("addr"):
+        targets.append(sess["addr"])
+    return targets
 
 
 class GameSpyServerDatabase(BaseManager):
@@ -86,6 +130,8 @@ def handle_natneg_init(nn, recv_data, addr, socket):
     """
     logger.log(logging.DEBUG, "Received initialization from %s:%d...", *addr)
 
+    nn.prune_stale_state()
+
     session_id = utils.get_int(recv_data, 8)
     output = bytearray(recv_data[0:14])
 
@@ -97,28 +143,74 @@ def handle_natneg_init(nn, recv_data, addr, socket):
 
     # Try to connect to the server
     gameid = utils.get_string(recv_data, 0x15)
+    port_type = recv_data[12]
     client_id = "%02x" % recv_data[13]
+    use_game_port = recv_data[14]
     localaddr = utils.get_local_addr(recv_data, 15)
 
-    nn.session_list.setdefault(session_id, {}).setdefault(client_id, {
+    session_map = nn.session_list.setdefault(session_id, {})
+    nn.session_timestamps[session_id] = time.monotonic()
+    client_id_session = session_map.setdefault(client_id, {
         'connected': False,
         'addr': '',
+        'game_addr': None,
+        'ctrl_addr': None,
+        'use_game_port': use_game_port,
         'localaddr': None,
         'serveraddr': None,
-        'gameid': None
+        'gameid': None,
     })
 
     # In fact, it's a pointer
-    client_id_session = nn.session_list[session_id][client_id]
     client_id_session['gameid'] = gameid
     client_id_session['addr'] = addr
-    client_id_session['localaddr'] = localaddr
+    client_id_session['use_game_port'] = use_game_port
+    if client_id_session['localaddr'] is None or localaddr[1] != 0:
+        client_id_session['localaddr'] = localaddr
+    if use_game_port == 1:
+        if port_type == 0:
+            client_id_session['game_addr'] = addr
+        else:
+            client_id_session['ctrl_addr'] = addr
+    else:
+        client_id_session['game_addr'] = addr
+        client_id_session['ctrl_addr'] = addr
 
-    for client in nn.session_list[session_id]:
+    for client in list(session_map):
         # Another pointer
-        client_session = nn.session_list[session_id][client]
-        if client_session['connected'] or client == client_id:
+        client_session = session_map[client]
+        if client == client_id:
             continue
+        if client_id_session['connected'] and client_session['connected']:
+            continue
+
+        game_addr_a = client_id_session.get('game_addr')
+        game_addr_b = client_session.get('game_addr')
+        if game_addr_a is None or game_addr_b is None:
+            continue
+
+        if game_addr_a[0] == game_addr_b[0] and game_addr_a != game_addr_b and _same_ip_relay_enabled():
+            relay_ip = nn.resolve_relay_ip(game_addr_a[0])
+            relay_port = nn.server_address[1]
+            nn.register_relay_pair(game_addr_a, game_addr_b, session_id)
+            connect_pkt = _build_nn_connect(recv_data, relay_ip, relay_port)
+            for target_sess in (client_id_session, client_session):
+                if target_sess['connected']:
+                    continue
+                for target_addr in _connect_targets(target_sess):
+                    nn.write_queue.put((bytearray(connect_pkt), target_addr, socket))
+                    logger.log(
+                        logging.DEBUG,
+                        "Sent relay connection request (%s:%d) to %s:%d...",
+                        relay_ip,
+                        relay_port,
+                        *target_addr,
+                    )
+                    logger.log(logging.DEBUG, "%s", utils.pretty_print_hex(connect_pkt))
+            continue
+
+        nn.unregister_relay_addr(game_addr_a)
+        nn.unregister_relay_addr(game_addr_b)
 
         # --- Send to requesting client
         # Get server info
@@ -127,22 +219,19 @@ def handle_natneg_init(nn, recv_data, addr, socket):
         logger.log(logging.DEBUG, "Found server from local ip/port: %s from %d", serveraddr, session_id)
 
         # Get public port
-        if client_session['serveraddr'] is not None:
+        if client_session.get('use_game_port') == 1:
+            publicport = game_addr_b[1]
+        elif client_session['serveraddr'] is not None:
             publicport = int(client_session['serveraddr']['publicport'])
         else:
             publicport = client_session['localaddr'][1] or client_session['addr'][1]
 
-        output = bytearray(recv_data[0:12])
-        output += utils.get_bytes_from_ip_str(client_session['addr'][0])
-        output += utils.get_bytes_from_short(publicport, True)
-
-        # Unknown, always seems to be \x42\x00
-        output += bytearray([0x42, 0x00])
-        output[7] = 0x05  # NN_CONNECT
-        nn.write_queue.put((output, client_id_session['addr'], socket))
-
-        logger.log(logging.DEBUG, "Sent connection request to %s:%d...", *client_id_session['addr'])
-        logger.log(logging.DEBUG, "%s", utils.pretty_print_hex(output))
+        if not client_id_session['connected']:
+            output = _build_nn_connect(recv_data, game_addr_b[0], publicport)
+            for target_addr in _connect_targets(client_id_session):
+                nn.write_queue.put((bytearray(output), target_addr, socket))
+                logger.log(logging.DEBUG, "Sent connection request to %s:%d...", *target_addr)
+                logger.log(logging.DEBUG, "%s", utils.pretty_print_hex(output))
 
         # --- Send to other client
         # Get server info
@@ -151,22 +240,19 @@ def handle_natneg_init(nn, recv_data, addr, socket):
         logger.log(logging.DEBUG, "Found server 2 from local ip/port: %s from %d", serveraddr, session_id)
 
         # Get public port
-        if client_id_session['serveraddr'] is not None:
+        if client_id_session.get('use_game_port') == 1:
+            publicport = game_addr_a[1]
+        elif client_id_session['serveraddr'] is not None:
             publicport = int(client_id_session['serveraddr']['publicport'])
         else:
             publicport = client_id_session['localaddr'][1] or client_id_session['addr'][1]
 
-        output = bytearray(recv_data[0:12])
-        output += utils.get_bytes_from_ip_str(client_id_session['addr'][0])
-        output += utils.get_bytes_from_short(publicport, True)
-
-        # Unknown, always seems to be \x42\x00
-        output += bytearray([0x42, 0x00])
-        output[7] = 0x05  # NN_CONNECT
-        nn.write_queue.put((output, client_session['addr'], socket))
-
-        logger.log(logging.DEBUG, "Sent connection request to %s:%d...", *client_session['addr'])
-        logger.log(logging.DEBUG, "%s", utils.pretty_print_hex(output))
+        if not client_session['connected']:
+            output = _build_nn_connect(recv_data, game_addr_a[0], publicport)
+            for target_addr in _connect_targets(client_session):
+                nn.write_queue.put((bytearray(output), target_addr, socket))
+                logger.log(logging.DEBUG, "Sent connection request to %s:%d...", *target_addr)
+                logger.log(logging.DEBUG, "%s", utils.pretty_print_hex(output))
 
 
 def handle_natneg_initack(nn, recv_data, addr, socket):
@@ -677,15 +763,52 @@ class GameSpyNatNegUDPServerHandler(socketserver.BaseRequestHandler):
     }
 
     def handle(self):
-        """Handle NAT Negotiation request."""
+        """Handle NAT Negotiation request or fast-path same-IP UDP relay."""
         recv_data, socket = self.request
         addr = self.client_address
+
+        is_nn_magic = recv_data.startswith(self.nn_magics)
+        is_nn_ping = is_nn_magic and len(recv_data) >= 8 and recv_data[7] == 0x07
+        if (not is_nn_magic) or is_nn_ping:
+            with self.server.relay_lock:
+                entry = self.server.relay_peers.get(addr)
+                if entry is not None:
+                    peer_addr = entry['peer']
+                    now = time.monotonic()
+                    entry['last_active'] = now
+                    peer_entry = self.server.relay_peers.get(peer_addr)
+                    if peer_entry is not None:
+                        peer_entry['last_active'] = now
+                    log_kind = None
+                    if is_nn_ping and not entry['ping_logged']:
+                        entry['ping_logged'] = True
+                        log_kind = "NN_CONNECT_PING"
+                    elif (not is_nn_magic) and not entry['gt2_logged']:
+                        entry['gt2_logged'] = True
+                        log_kind = "GT2"
+                else:
+                    peer_addr = None
+                    log_kind = None
+            if peer_addr is not None:
+                socket.sendto(recv_data, peer_addr)
+                if log_kind is not None:
+                    logger.log(
+                        logging.INFO,
+                        "Relayed first %s packet (%d bytes) %s:%d -> %s:%d",
+                        log_kind,
+                        len(recv_data),
+                        addr[0],
+                        addr[1],
+                        peer_addr[0],
+                        peer_addr[1],
+                    )
+                return
 
         logger.log(logging.DEBUG, "Connection from %s:%d...", *addr)
         logger.log(logging.DEBUG, "%s", utils.pretty_print_hex(recv_data))
 
         # Make sure it's a legal packet
-        if not recv_data.startswith(self.nn_magics):
+        if not is_nn_magic:
             logger.log(logging.ERROR, "Aborted due to illegal packet!")
             return
 
@@ -705,14 +828,110 @@ class GameSpyNatNegUDPServer(socketserver.UDPServer):
     def __init__(self, server_address=dwc_config.get_ip_port('GameSpyNatNegServer'), RequestHandlerClass=GameSpyNatNegUDPServerHandler, bind_and_activate=True):
         socketserver.UDPServer.__init__(self, server_address, RequestHandlerClass, bind_and_activate)
         self.session_list = {}
+        self.session_timestamps = {}
         self.natneg_preinit_session = {}
+        self.relay_peers = {}
+        self.relay_lock = threading.Lock()
         self.secret_key_list = gs_utils.generate_secret_keys("gslist.cfg")
 
         self.server_manager = GameSpyServerDatabase(address=dwc_config.get_ip_port('GameSpyManager'))
         self.server_manager.connect()
 
         self.write_queue = queue.Queue()
-        threading.Thread(target=self.write_queue_worker).start()
+        threading.Thread(target=self.write_queue_worker, daemon=True).start()
+
+    def resolve_relay_ip(self, peer_ip: str) -> str:
+        """Return the server IPv4 that NN_CONNECT should direct same-IP peers toward."""
+        if peer_ip == "127.0.0.1":
+            return "127.0.0.1"
+        configured = os.environ.get("WFC_RELAY_IP") or os.environ.get("WFC_PUBLIC_IP")
+        if configured:
+            return configured.strip()
+        return _detect_default_ipv4()
+
+    def register_relay_pair(self, addr_a, addr_b, session_id) -> None:
+        """Register or refresh a bidirectional UDP relay pair for two same-IP game sockets."""
+        log_enabled = False
+        with self.relay_lock:
+            existing_a = self.relay_peers.get(addr_a)
+            existing_b = self.relay_peers.get(addr_b)
+            now = time.monotonic()
+            if (
+                existing_a is not None
+                and existing_b is not None
+                and existing_a['peer'] == addr_b
+                and existing_b['peer'] == addr_a
+                and existing_a['session_id'] == session_id
+            ):
+                existing_a['last_active'] = now
+                existing_b['last_active'] = now
+                return
+
+            for addr in (addr_a, addr_b):
+                old_entry = self.relay_peers.pop(addr, None)
+                if old_entry is not None:
+                    old_peer = old_entry['peer']
+                    rev = self.relay_peers.get(old_peer)
+                    if rev is not None and rev['peer'] == addr:
+                        self.relay_peers.pop(old_peer, None)
+
+            self.relay_peers[addr_a] = {
+                'peer': addr_b,
+                'session_id': session_id,
+                'last_active': now,
+                'ping_logged': False,
+                'gt2_logged': False,
+            }
+            self.relay_peers[addr_b] = {
+                'peer': addr_a,
+                'session_id': session_id,
+                'last_active': now,
+                'ping_logged': False,
+                'gt2_logged': False,
+            }
+            log_enabled = True
+
+        if log_enabled:
+            logger.log(
+                logging.INFO,
+                "Enabled same-IP UDP relay for session %08x: %s:%d <-> %s:%d",
+                session_id,
+                addr_a[0],
+                addr_a[1],
+                addr_b[0],
+                addr_b[1],
+            )
+
+    def unregister_relay_addr(self, addr) -> None:
+        """Remove addr and its reverse peer mapping from relay_peers if present."""
+        if addr is None:
+            return
+        with self.relay_lock:
+            entry = self.relay_peers.pop(addr, None)
+            if entry is not None:
+                peer_addr = entry['peer']
+                rev = self.relay_peers.get(peer_addr)
+                if rev is not None and rev['peer'] == addr:
+                    self.relay_peers.pop(peer_addr, None)
+
+    def prune_stale_state(self) -> None:
+        """Expire idle relay routes and abandoned NATNeg sessions."""
+        now = time.monotonic()
+        with self.relay_lock:
+            stale_addrs = [
+                addr for addr, entry in self.relay_peers.items()
+                if now - entry['last_active'] > RELAY_IDLE_TIMEOUT
+            ]
+            for addr in stale_addrs:
+                self.relay_peers.pop(addr, None)
+
+        stale_sessions = [
+            sid for sid, ts in self.session_timestamps.items()
+            if now - ts > SESSION_IDLE_TIMEOUT
+        ]
+        for sid in stale_sessions:
+            self.session_timestamps.pop(sid, None)
+            self.session_list.pop(sid, None)
 
     def write_queue_send(self, data, address, socket):
         time.sleep(0.05)
@@ -721,13 +940,15 @@ class GameSpyNatNegUDPServer(socketserver.UDPServer):
     def write_queue_worker(self):
         while True:
             data, address, socket = self.write_queue.get()
-            threading.Thread(target=self.write_queue_send, args=(data, address, socket)).start()
+            threading.Thread(target=self.write_queue_send, args=(data, address, socket), daemon=True).start()
             self.write_queue.task_done()
 
     def get_server_info(self, gameid, session_id, client_id):
-        """Get server by public IP."""
+        """Get server by public IP and game port."""
         server = None
-        ip_str = self.session_list[session_id][client_id]['addr'][0]
+        sess = self.session_list[session_id][client_id]
+        ip_str = sess['addr'][0]
+        game_addr = sess.get('game_addr')
         servers = self.server_manager.get_natneg_server(session_id)._getvalue()
 
         if servers is None:
@@ -737,7 +958,13 @@ class GameSpyNatNegUDPServer(socketserver.UDPServer):
             if server is not None:
                 break
             ip = str(utils.get_ip_from_str(ip_str, console))
-            server = next((s for s in servers if s['publicip'] == ip), None)
+            if game_addr is not None:
+                server = next(
+                    (s for s in servers if s['publicip'] == ip and s.get('publicport') == str(game_addr[1])),
+                    None,
+                )
+            if server is None:
+                server = next((s for s in servers if s['publicip'] == ip), None)
 
         return server
 

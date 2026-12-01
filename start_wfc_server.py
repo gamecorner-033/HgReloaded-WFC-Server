@@ -178,6 +178,8 @@ def main() -> int:
             dns_cmd.extend(["--bind-ip", bind_ip])
         client_dns = lan_ip
 
+    child_env.setdefault("WFC_RELAY_IP", client_dns)
+
     http_cmd = [
         python_exe,
         "-u",
