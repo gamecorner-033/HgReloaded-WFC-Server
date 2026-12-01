@@ -325,6 +325,7 @@ def test_nas_and_gpcm_and_gpsp(host: str, http_port: int) -> None:
     print(f"[PASS] NAS acctcreate (userid={client.userid}) & login (returncd=001, token len={len(client.authtoken)})")
 
     try:
+        client.send(f"\\updatepro\\\\sesskey\\{client.sesskey}\\lastname\\E2ELASTNAME01\\final\\")
         client.send(f"\\getprofile\\\\sesskey\\{client.sesskey}\\profileid\\{profileid}\\id\\2\\final\\")
         pkv = client.wait_for(lambda m: "profileid" in m and "userid" in m and "sig" in m)
         assert pkv.get("profileid") == profileid, f"getprofile profileid mismatch: {pkv!r}"
@@ -338,7 +339,7 @@ def test_nas_and_gpcm_and_gpsp(host: str, http_port: int) -> None:
     finally:
         client.logout_and_close()
 
-    # GPSP TCP 29901 otherslist lookup
+    # GPSP TCP 29901 otherslist & search lookups
     gpsp = socket.create_connection((host, 29901), timeout=5)
     try:
         q = f"\\otherslist\\\\numopids\\1\\opids\\{profileid}\\final\\"
@@ -347,7 +348,24 @@ def test_nas_and_gpcm_and_gpsp(host: str, http_port: int) -> None:
         assert "\\otherslist\\" in reply and f"\\o\\{profileid}" in reply and "\\oldone\\\\final\\" in reply, (
             f"Unexpected GPSP reply: {reply!r}"
         )
-        print(f"[PASS] GPSP otherslist lookup for profileid={profileid}")
+        q_miss = (
+            f"\\search\\\\sesskey\\{client.sesskey}\\profileid\\{profileid}"
+            "\\namespaceid\\0\\lastname\\NONEXISTENT_LASTNAME\\gamename\\pokemondpds\\final\\"
+        )
+        gpsp.sendall(q_miss.encode("ascii"))
+        reply_miss = gpsp.recv(4096).decode("ascii")
+        assert "\\bsrdone\\\\more\\0\\final\\" in reply_miss, f"Unexpected empty GPSP search reply: {reply_miss!r}"
+
+        q_hit = (
+            f"\\search\\\\sesskey\\{client.sesskey}\\profileid\\{profileid}"
+            "\\namespaceid\\0\\lastname\\E2ELASTNAME01\\gamename\\pokemondpds\\final\\"
+        )
+        gpsp.sendall(q_hit.encode("ascii"))
+        reply_hit = gpsp.recv(4096).decode("ascii")
+        assert f"\\bsr\\{profileid}\\" in reply_hit and "\\bsrdone\\\\more\\0\\final\\" in reply_hit, (
+            f"Unexpected matching GPSP search reply: {reply_hit!r}"
+        )
+        print(f"[PASS] GPSP otherslist & search lookups for profileid={profileid}")
     finally:
         gpsp.close()
 

@@ -89,6 +89,10 @@ class PlayerSearch(LineReceiver):
 
                 if data_parsed['__cmd__'] == "otherslist":
                     self.perform_otherslist(data_parsed)
+                elif data_parsed['__cmd__'] == "search":
+                    self.perform_search(data_parsed)
+                elif data_parsed['__cmd__'] == "others":
+                    self.perform_others(data_parsed)
                 else:
                     logger.log(logging.DEBUG, "Found unknown search command, don't know"
                                " how to handle '%s'.", data_parsed['__cmd__'])
@@ -150,6 +154,38 @@ class PlayerSearch(LineReceiver):
         msg_d.append(('oldone', ""))
         msg = gs_query.create_gamespy_message(msg_d)
 
+        logger.log(logging.DEBUG, "SENDING: %s", msg)
+        if self.transport:
+            self.transport.write(msg.encode("ascii"))
+
+    def perform_search(self, data_parsed):
+        profiles = self.db.search_profiles(
+            nick=data_parsed.get('nick'),
+            uniquenick=data_parsed.get('uniquenick'),
+            firstname=data_parsed.get('firstname'),
+            lastname=data_parsed.get('lastname'),
+            email=data_parsed.get('email'),
+        )
+        msg_d = []
+        for profile in profiles:
+            uniquenick = profile.get('uniquenick') or ''
+            msg_d.extend([
+                ('bsr', str(profile['profileid'])),
+                ('nick', uniquenick),
+                ('uniquenick', uniquenick),
+                ('firstname', profile.get('firstname') or ''),
+                ('lastname', profile.get('lastname') or ''),
+                ('email', profile.get('email') or ''),
+            ])
+        msg_d.extend([('bsrdone', ''), ('more', '0')])
+        msg = gs_query.create_gamespy_message(msg_d)
+
+        logger.log(logging.DEBUG, "SENDING: %s", msg)
+        if self.transport:
+            self.transport.write(msg.encode("ascii"))
+
+    def perform_others(self, data_parsed):
+        msg = gs_query.create_gamespy_message([('odone', '')])
         logger.log(logging.DEBUG, "SENDING: %s", msg)
         if self.transport:
             self.transport.write(msg.encode("ascii"))

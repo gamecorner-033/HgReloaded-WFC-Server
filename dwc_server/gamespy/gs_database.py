@@ -221,6 +221,33 @@ class GamespyDatabase(object):
                 profile = self.get_dict(row)
         return profile
 
+    def search_profiles(self, nick=None, uniquenick=None, firstname=None, lastname=None, email=None, limit=50):
+        clauses = []
+        params = []
+        if nick:
+            clauses.append("uniquenick = ?")
+            params.append(nick)
+        if uniquenick:
+            clauses.append("uniquenick = ?")
+            params.append(uniquenick)
+        if firstname:
+            clauses.append("firstname = ?")
+            params.append(firstname)
+        if lastname:
+            clauses.append("lastname = ?")
+            params.append(lastname)
+        if email:
+            clauses.append("email = ?")
+            params.append(email)
+        if not clauses:
+            return []
+
+        query = "SELECT * FROM users WHERE " + " AND ".join(clauses) + " LIMIT ?"
+        params.append(int(limit))
+        with Transaction(self.conn) as tx:
+            rows = tx.queryall(query, tuple(params))
+            return [self.get_dict(row) for row in rows]
+
     def perform_login(self, userid, password, gsbrcd):
         with Transaction(self.conn) as tx:
             row = tx.queryone("SELECT * FROM users WHERE userid = ? and gsbrcd = ?", (userid, gsbrcd))
